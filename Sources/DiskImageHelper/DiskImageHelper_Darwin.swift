@@ -12,34 +12,25 @@ import Testing
 
 @available(macOS 10.15.4, *)
 public struct DiskImageHelper: Sendable {
-    public struct DiskutilError: Error {
-        let status: Int32
-        let stderr: String
+    public enum Error: Swift.Error, Sendable {
+        case noMountPoint
+        case diskutilError(status: Int32, stderr: String)
+        case hdiutilError(status: Int32, stderr: String)
 
-        init(status: Int32, stderr: Pipe) {
-            self.status = status
+        init(process: Process) {
+            let status = process.terminationStatus
 
-            if let data = try? stderr.fileHandleForReading.readToEnd(),
-               let err = String(data: data, encoding: .utf8) {
-                self.stderr = err
+            let stderr = if let data = try? (process.standardError as? Pipe)?.fileHandleForReading.readToEnd(),
+                            let err = String(data: data, encoding: .utf8) {
+                err
             } else {
-                self.stderr = "(unknown)"
+                "(unknown)"
             }
-        }
-    }
 
-    public struct HdiutilError: Error {
-        let status: Int32
-        let stderr: String
-
-        init(status: Int32, stderr: Pipe) {
-            self.status = status
-
-            if let data = try? stderr.fileHandleForReading.readToEnd(),
-               let err = String(data: data, encoding: .utf8) {
-                self.stderr = err
-            } else {
-                self.stderr = "(unknown)"
+            self = switch process.executableURL?.lastPathComponent {
+            case "diskutil": .diskutilError(status: status, stderr: stderr)
+            case "hdiutil": .hdiutilError(status: status, stderr: stderr)
+            default: fatalError("invalid error type")
             }
         }
     }
@@ -139,7 +130,7 @@ public struct DiskImageHelper: Sendable {
             guard let stdout = try stdoutHandle.readToEnd(),
                   let dict = try PropertyListSerialization.propertyList(from: stdout, format: nil) as? [String : Any],
                   let path = dict["image-path"] as? String else {
-                throw DiskutilError(status: process.terminationStatus, stderr: stderrPipe)
+                throw Error(process: process)
             }
 
             return URL(filePath: path)
@@ -148,7 +139,7 @@ public struct DiskImageHelper: Sendable {
                   let array = try PropertyListSerialization.propertyList(from: stdout, format: nil) as? [String],
                   array.count == 1,
                   let path = array.first else {
-                throw HdiutilError(status: process.terminationStatus, stderr: stderrPipe)
+                throw Error(process: process)
             }
 
             return URL(fileURLWithPath: path)
@@ -156,6 +147,21 @@ public struct DiskImageHelper: Sendable {
     }
 
     public func mountImage(url: URL, readOnly: Bool) throws -> (mountPoint: URL, rootDirectory: URL, devEntry: URL) {
+        let (mountPoint, rootDirectory, devEntry) = try self.attachImage(url: url, mount: true, readOnly: readOnly)
+
+        guard let mountPoint, let rootDirectory else {
+            try? self.detachImage(devEntry: devEntry)
+            throw Error.noMountPoint
+        }
+
+        return (mountPoint: mountPoint, rootDirectory: rootDirectory, devEntry: devEntry)
+    }
+
+    public func attachImage(
+        url: URL,
+        mount: Bool = true,
+        readOnly: Bool
+    ) throws -> (mountPoint: URL?, rootDirectory: URL?, devEntry: URL) {
         let process = Process()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -163,14 +169,22 @@ public struct DiskImageHelper: Sendable {
         var args: [String] = []
 
         if #available(macOS 27.0, *) {
-            args = ["image", "attach", url.path(percentEncoded: false), "--plist"]
+            args = ["image", "attach"]
+            if !mount {
+                args.append("--noMount")
+            }
+            args += [url.path(percentEncoded: false), "--plist"]
             if readOnly {
                 args.append("--readOnly")
             }
 
             process.executableURL = URL(filePath: "/usr/sbin/diskutil")
         } else {
-            args = ["attach", url.path, "-plist"]
+            args = ["attach"]
+            if !mount {
+                args.append("-nomount")
+            }
+            args += [url.path, "-plist"]
             if readOnly {
                 args.append("-readonly")
             }
@@ -182,39 +196,42 @@ public struct DiskImageHelper: Sendable {
         process.standardError = stderr
 
         try process.run()
+        let data = try stdout.fileHandleForReading.readToEnd()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0,
-              let data = try stdout.fileHandleForReading.readToEnd(),
-              let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String : Any] else {
-            if #available(macOS 27.0, *) {
-                throw DiskutilError(status: process.terminationStatus, stderr: stderr)
-            } else {
-                throw HdiutilError(status: process.terminationStatus, stderr: stderr)
-            }
+              let data,
+              let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String : Any],
+              let entities = dict["system-entities"] as? [[String : Any]] else {
+            throw Error(process: process)
         }
 
-        for eachEntity in try #require(dict["system-entities"] as? [[String : Any]]) {
-            if let mountPoint = eachEntity["mount-point"] as? String, let devEntry = eachEntity["dev-entry"] as? String {
-                let mountPointURL = URL(fileURLWithPath: mountPoint)
-                let devEntryURL = if #available(macOS 27.0, *) {
-                    URL(filePath: "/dev/\(devEntry)")
-                } else {
-                    URL(fileURLWithPath: devEntry)
+        // `diskutil image attach` reports bare BSD names ("disk4"), while `hdiutil attach` reports full paths
+        func devEntryURL(_ devEntry: String) -> URL {
+            URL(fileURLWithPath: devEntry.hasPrefix("/") ? devEntry : "/dev/\(devEntry)")
+        }
+
+        if mount {
+            for eachEntity in entities {
+                if let mountPoint = eachEntity["mount-point"] as? String, let devEntry = eachEntity["dev-entry"] as? String {
+                    let mountPointURL = URL(fileURLWithPath: mountPoint)
+
+                    return (mountPoint: mountPointURL, rootDirectory: mountPointURL, devEntry: devEntryURL(devEntry))
                 }
-
-                return (mountPoint: mountPointURL, rootDirectory: mountPointURL, devEntry: devEntryURL)
             }
+        } else if let devEntry = entities.lazy.compactMap({ $0["dev-entry"] as? String }).first {
+            return (mountPoint: nil, rootDirectory: nil, devEntry: devEntryURL(devEntry))
         }
 
-        if #available(macOS 27.0, *) {
-            throw DiskutilError(status: process.terminationStatus, stderr: stderr)
-        } else {
-            throw HdiutilError(status: process.terminationStatus, stderr: stderr)
-        }
+        throw Error(process: process)
     }
 
+
     public func unmountImage(mountPoint: URL, devEntry: URL, maxAttempts: Int = 10) throws {
+        try self.detachImage(devEntry: devEntry, maxAttempts: maxAttempts)
+    }
+
+    public func detachImage(devEntry: URL, maxAttempts: Int = 10) throws {
         for i in 0..<maxAttempts {
             do {
                 let process = Process()
@@ -228,13 +245,13 @@ public struct DiskImageHelper: Sendable {
                 process.waitUntilExit()
 
                 guard process.terminationStatus == 0 else {
-                    throw DiskutilError(status: process.terminationStatus, stderr: stderr)
+                    throw Error(process: process)
                 }
 
                 return
-            } catch let error as DiskutilError {
+            } catch Error.diskutilError(status: let status, stderr: let stderr) {
                 if i == maxAttempts - 1 || (try? devEntry.checkResourceIsReachable()) != true {
-                    throw error
+                    throw Error.diskutilError(status: status, stderr: stderr)
                 } else {
                     let process = Process()
                     process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")

@@ -16,6 +16,7 @@ import Testing
 public struct DiskImageHelper: Sendable {
     public enum Error: Swift.Error, Sendable {
         case readOnlyFileSystem(FileSystem)
+        case notMounted
     }
 
     public enum FileSystem: String, CaseIterable, Codable, Sendable {
@@ -141,6 +142,7 @@ public struct DiskImageHelper: Sendable {
         static let mount = URL(filePath: "/usr/bin/mount")
         static let umount = URL(filePath: "/usr/bin/umount")
         static let sudo = URL(filePath: "/usr/bin/sudo")
+        static let chown = URL(filePath: "/usr/bin/chown")
     }
 
     public static let shared = Self.init()
@@ -193,28 +195,64 @@ public struct DiskImageHelper: Sendable {
     }
 
     public func mountImage(url: URL, readOnly: Bool) throws -> (mountPoint: URL, rootDirectory: URL, devEntry: URL) {
-        let tempDir = FileManager.default.temporaryDirectory
-        let mountPoint = tempDir.appending(
-            path: "\(url.lastPathComponent)-\(UUID().uuidString)",
-            directoryHint: .isDirectory
-        )
+        let (mountPoint, rootDirectory, devEntry) = try self.attachImage(url: url, mount: true, readOnly: readOnly)
+
+        guard let mountPoint, let rootDirectory else {
+            try? self.teardownLoop(devEntry: devEntry)
+            throw Error.notMounted
+        }
+
+        return (mountPoint: mountPoint, rootDirectory: rootDirectory, devEntry: devEntry)
+    }
+
+    public func attachImage(
+        url: URL,
+        mount: Bool = true,
+        readOnly: Bool
+    ) throws -> (mountPoint: URL?, rootDirectory: URL?, devEntry: URL) {
         let devEntry = try self.setupLoop(url: url, readOnly: readOnly)
 
-        do {
-            try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
-            let rootDir = try self.mountLoop(devEntry: devEntry, at: mountPoint, readOnly: readOnly)
+        var mountPoint: URL? = nil
+        var rootDirectory: URL? = nil
 
-            return (mountPoint: mountPoint, rootDirectory: rootDir, devEntry: devEntry)
-        } catch {
-            try? self.teardownLoop(devEntry: devEntry)
+        if mount {
+            let mnt = FileManager.default.temporaryDirectory.appending(
+                path: "\(url.lastPathComponent)-\(UUID().uuidString)",
+                directoryHint: .isDirectory
+            )
 
-            mountPoint.withUnsafeFileSystemRepresentation {
-                if let path = $0 {
-                    rmdir(path)
+            do {
+                try FileManager.default.createDirectory(at: mnt, withIntermediateDirectories: true)
+                mountPoint = mnt
+                rootDirectory = try self.mountLoop(devEntry: devEntry, at: mnt, readOnly: readOnly)
+            } catch {
+                try? self.teardownLoop(devEntry: devEntry)
+
+                mnt.withUnsafeFileSystemRepresentation {
+                    if let path = $0 {
+                        rmdir(path)
+                    }
                 }
+                throw error
             }
-            throw error
+        } else {
+            do {
+                try self.runTool(
+                    url: Tools.chown,
+                    arguments: ["\(getuid())", devEntry.path(percentEncoded: false)],
+                    useSudo: true
+                )
+            } catch {
+                try? self.teardownLoop(devEntry: devEntry)
+                throw error
+            }
         }
+
+        return (mountPoint: mountPoint, rootDirectory: rootDirectory, devEntry: devEntry)
+    }
+
+    public func detachImage(devEntry: URL) throws {
+        try self.teardownLoop(devEntry: devEntry)
     }
 
     private func setupLoop(url: URL, readOnly: Bool) throws -> URL {
@@ -244,7 +282,13 @@ public struct DiskImageHelper: Sendable {
     }
 
     private func teardownLoop(devEntry: URL) throws {
-        try self.runTool(url: Tools.losetup, arguments: ["-d", devEntry.path(percentEncoded: false)])
+        let path = devEntry.path(percentEncoded: false)
+
+        // Loop device nodes persist after being detached, so hand ownership back to root in case
+        // attachImage(url:mount:readOnly:) gave it to the current user. Harmless if it is already root's.
+        _ = try? self.runTool(url: Tools.chown, arguments: ["0", path], useSudo: true)
+
+        try self.runTool(url: Tools.losetup, arguments: ["-d", path], useSudo: true)
     }
 
     private func mountLoop(
