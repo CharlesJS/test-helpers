@@ -170,7 +170,40 @@ struct DiskImageHelperTests {
         #expect(devEntry.path(percentEncoded: false).hasPrefix("/dev/"))
     }
 
-    // MARK: - unmountImage Tests
+    @Test(arguments: [true, false])
+    func attachRawImageWithoutMounting(readOnly: Bool) async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let size = 1024 * 1024
+        let marker = Data("DiskImageHelper raw image marker".utf8)
+        let contents = marker + Data(count: size - marker.count * 2) + marker
+        let imageURL = tempDir.appendingPathComponent("raw.img")
+        try contents.write(to: imageURL)
+
+        let mounts = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) ?? []
+
+        let (mountPoint, rootDir, devEntry) = try DiskImageHelper.shared.attachImage(
+            url: imageURL,
+            mount: false,
+            readOnly: readOnly
+        )
+
+        defer { try? DiskImageHelper.shared.detachImage(devEntry: devEntry) }
+
+        #expect(mountPoint == nil)
+        #expect(rootDir == nil)
+        #expect(devEntry.path(percentEncoded: false).hasPrefix("/dev/"))
+        #expect(FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) == mounts)
+
+        // the device node should be readable without root privileges
+        let handle = try FileHandle(forReadingFrom: devEntry)
+        #expect(try handle.read(upToCount: marker.count) == marker)
+        try handle.seek(toOffset: UInt64(size - marker.count))
+        #expect(try handle.read(upToCount: marker.count) == marker)
+        try handle.close()
+    }
 
     @Test func unmountImageSuccessfullyDetaches() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
